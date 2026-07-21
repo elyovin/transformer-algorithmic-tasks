@@ -1,14 +1,15 @@
-# Small config (~0.8M params, CPU-friendly). Everything is identical across the
-# three PE variants except `pe_variant`, so any OOD difference is due to PE alone.
+# Small config (~0.8M params for the dense baseline, CPU-friendly).
+# This branch keeps the architecture fixed and only varies positional encoding
+# and the Q/K/V projection-learning regime.
 _target_: src.model.transformer.DecoderTransformer
-vocab_size: 14        # digits 0-9, +, =, <eos>, <pad>
+vocab_size: 28        # digits, separators, <eos>, <pad>, and value letters a-j
 d_model: 128
 n_layers: 4
 n_heads: 2
 head_dim: 64
-d_ff: 512             # 4x expansion
-max_len: 64           # covers the longest OOD sequence (~49); absolute PE
-                      # positions beyond the training range are untrained (the point)
-pe_variant: absolute  # override per run: absolute | nope | rope
+d_ff: 512
+max_len: 128          # covers all default train/OOD sweeps in this branch
+pe_variant: nope      # override if needed: absolute | nope | rope
+attention_mode: full  # full | k_only_identity | k_only_random
 dropout: 0.0
 pad_id: 13

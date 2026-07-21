@@ -1,0 +1,6 @@
+train:
+  - _target_: src.metrics.exact_match.ExactMatch
+    name: "ExactMatch"
+inference:
+  - _target_: src.metrics.exact_match.ExactMatch
+    name: "ExactMatch"

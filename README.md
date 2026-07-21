@@ -1,112 +1,254 @@
 # transformer-algorithmic-tasks
 
-From-scratch decoder-only transformer for **algorithmic tasks**. This branch validates the
-training/evaluation harness on **reversed-digit addition** by reproducing a well-documented
-length-generalization effect:
+Branch for hypothesis: **K-only attention is sufficient for retrieval, but insufficient for content transformation.**
 
-> A small transformer learns addition in-distribution with **any** positional encoding, but
-> **generalizes to longer operands** very differently: learned **absolute** PE collapses toward 0,
-> while **NoPE** and **RoPE** degrade gracefully.
+Working branch created for this experiment:
 
-If this reproduces, the data generator, loss masking, training loop, and exact-match evaluator are
-trustworthy and can be reused for the larger ablation.
-
-## Task / data format
-
-Operands are written **least-significant digit first** so the carry propagates left-to-right:
-
-```
-a=58392, b=74918, s=133310
-tokens:  2 9 3 8 5 + 8 1 9 4 7 = 0 1 3 3 3 1 <eos>
-         └ rev(a) ┘   └ rev(b) ┘   └── rev(s) ──┘
+```bash
+git switch polina/k-only-attention-hypothesis
 ```
 
-The loss is computed on the **answer tokens only** (`rev(s)` + `<eos>`). Vocabulary (14 tokens):
-digits `0-9`, `+`, `=`, `<eos>`, `<pad>`.
+## 1. Motivation
 
-- **Train:** operand lengths 1–5 (fresh, generated on the fly).
-- **In-distribution eval:** lengths 1–5.
-- **OOD eval:** lengths 6…15, evaluated per length (the money-plot curve).
+This branch extends the original addition-only repository into a small controlled benchmark for comparing three decoder-only Transformer attention regimes:
 
-## Model
+- `full`: standard learnable `W_q`, `W_k`, `W_v`
+- `k_only_identity`: only `W_k` is learnable; `W_q` and `W_v` are fixed identity-style projections
+- `k_only_random`: only `W_k` is learnable; `W_q` and `W_v` are frozen random projections
 
-Small decoder-only transformer (**~0.8M params, CPU-friendly**): `d_model=128, n_layers=4,
-n_heads=2, head_dim=64, d_ff=512`, pre-norm, GELU, causal. One flag
-`model.pe_variant ∈ {absolute, nope, rope}` selects the positional encoding; everything else is
-identical, so any OOD difference is attributable to the PE alone.
+The design is motivated by work showing that reducing the number of key/value heads can preserve a large fraction of performance in some settings:
 
-## Install
+- Noam Shazeer, *Fast Transformer Decoding: One Write-Head is All You Need* (arXiv 2019): <https://arxiv.org/abs/1911.02150>
+- Joshua Ainslie et al., *GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints* (EMNLP 2023): <https://aclanthology.org/2023.emnlp-main.298/>
 
-Uses [`uv`](https://docs.astral.sh/uv/) (Python pinned in `.python-version`).
+Those papers motivate the idea that the addressing part of attention can often be compressed. This branch tests a stronger hypothesis in a controlled synthetic setting: if attention is used mainly for retrieval, learning `W_k` may be enough; if the task requires transforming or reorganizing content, fixing `W_q` and `W_v` should hurt much more.
+
+## 2. What exactly is being tested
+
+The code compares the same small decoder-only Transformer across four tasks:
+
+### Retrieval-style tasks
+
+- `kv_retrieval`
+  - Input is a list of key-value pairs and a query key.
+  - The model must output the value associated with that key.
+  - Example pattern: `3 : a , 8 : d , 1 : c ? 8 = d <eos>`
+
+- `index_retrieval`
+  - Input is a short sequence and an index.
+  - The model must output the item stored at that position.
+  - Example pattern: `7 , 1 , 4 , 9 @ 2 = 4 <eos>`
+
+### Transformation-style tasks
+
+- `addition`
+  - Reversed-digit addition from the original branch.
+  - Example pattern: `2 9 3 8 5 + 8 1 9 4 7 = 0 1 3 3 3 1 <eos>`
+
+- `sorting`
+  - Input is an unsorted digit list.
+  - The model must output the sorted list.
+  - Example pattern: `3 , 1 , 4 , 2 = 1 , 2 , 3 , 4 <eos>`
+
+### Core experimental logic
+
+The hypothesis is not tested by changing dataset size, optimizer, or model width between variants. Instead, for a fixed task and fixed training protocol, we only change the attention regime:
+
+- `full` should be the dense baseline.
+- `k_only_identity` should remain competitive on retrieval tasks if the main burden is learning a useful addressing map through keys.
+- `k_only_random` is a stricter stress test. If it still works on retrieval, that is stronger support for the hypothesis.
+- Both K-only variants should degrade more sharply on `addition` and `sorting`, where the model must transform, compose, or iteratively manipulate content rather than just point to stored content.
+
+## 3. Install
+
+The repo uses `uv` and Python 3.11.
 
 ```bash
 uv sync
 uv run pre-commit install   # optional
 ```
 
-## Train the three variants
+## 4. Recommended default setting
+
+By default this branch uses:
+
+- `model.pe_variant=nope`
+- `model.attention_mode=full`
+- `task=addition`
+
+This is intentional. Positional encoding is an orthogonal variable from the K-only hypothesis. The cleanest first comparison is to keep positional encoding fixed and compare only `full` vs K-only attention modes. You can still override `model.pe_variant=absolute` or `model.pe_variant=rope` if you want a larger grid.
+
+## 5. Training a single run
+
+Example: train the dense baseline for KV retrieval.
 
 ```bash
-bash scripts/train_all_variants.sh          # absolute, nope, rope (same seed + budget)
-# or individually:
-uv run python train.py model.pe_variant=nope writer.run_name=addition_nope
+uv run python train.py   task=kv_retrieval   model.pe_variant=nope   model.attention_mode=full   writer.run_name=kv_retrieval_full_nope
 ```
 
-Checkpoints land in `saved/<run_name>/model_best.pth`. On CPU each variant trains in minutes–tens
-of minutes. If too slow, reduce `trainer.epoch_len` / `trainer.n_epochs` (do **not** shrink the
-model — its ~0.8M size is fixed by the design).
-
-## Evaluate
-
-Single length (autoregressive greedy exact-match):
+Example: train the K-only identity variant for sorting.
 
 ```bash
-uv run python inference.py model.pe_variant=absolute \
-  inferencer.from_pretrained=saved/addition_absolute/model_best.pth \
-  inferencer.eval_length=10
+uv run python train.py   task=sorting   model.pe_variant=nope   model.attention_mode=k_only_identity   writer.run_name=sorting_k_only_identity_nope
 ```
 
-Full per-length curve, money plot, and PASS/FAIL verdict:
+### Important training note
+
+For a clean comparison, always keep the following identical across variants for the same task:
+
+- random seed
+- optimizer and LR schedule
+- model size
+- number of epochs / steps
+- train length range
+
+Only `model.attention_mode` should differ inside a task-specific ablation.
+
+## 6. Running the full hypothesis suite
+
+To run the full default grid:
 
 ```bash
-uv run jupyter lab notebooks/length_generalization.ipynb   # Restart & Run All
+bash scripts/train_k_only_suite.sh
 ```
 
-## Experiment tracking (wandb)
+This launches the following combinations:
 
-Defaults to **offline** — logs to `./wandb/`, no account or login needed. To use live dashboards:
+- tasks: `kv_retrieval`, `index_retrieval`, `addition`, `sorting`
+- attention modes: `full`, `k_only_identity`, `k_only_random`
+- positional encoding: `nope`
+
+The default run names are:
+
+- `kv_retrieval_full_nope`
+- `kv_retrieval_k_only_identity_nope`
+- `kv_retrieval_k_only_random_nope`
+- `index_retrieval_full_nope`
+- `index_retrieval_k_only_identity_nope`
+- `index_retrieval_k_only_random_nope`
+- `addition_full_nope`
+- `addition_k_only_identity_nope`
+- `addition_k_only_random_nope`
+- `sorting_full_nope`
+- `sorting_k_only_identity_nope`
+- `sorting_k_only_random_nope`
+
+Checkpoints are saved under:
+
+```text
+saved/<run_name>/model_best.pth
+```
+
+If you want a different positional encoding for the entire suite, set an environment variable before launching:
 
 ```bash
-wandb login                       # stores the key in ~/.netrc (outside the repo)
-# or: export WANDB_API_KEY=...    # e.g. from a gitignored .env
-uv run python train.py writer.mode=online writer.entity=<your-entity>
+PE_VARIANT=rope bash scripts/train_k_only_suite.sh
 ```
 
-**Never commit secrets.** `.env` is gitignored; a template lives in `.env.example`. API keys must
-come from `wandb login` or the `WANDB_API_KEY` env var — they are never hardcoded in configs.
-
-## Tests
+You can also forward Hydra overrides through the script, for example:
 
 ```bash
-uv run pytest -q     # data-format + loss-mask guardrails and model sanity (CPU)
+bash scripts/train_k_only_suite.sh trainer.n_epochs=10 trainer.epoch_len=150 trainer.seed=7
 ```
 
-## Success criteria (checked mechanically in the notebook verdict)
+## 7. Evaluating a single checkpoint
 
-1. In-distribution exact-match ≥ ~0.95 for all three variants.
-2. OOD: absolute PE collapses toward 0; NoPE (and RoPE) stay materially higher on the first OOD lengths.
-3. The accuracy-vs-length curve visibly separates the variants past the train boundary (length 5).
+Example: evaluate the KV retrieval dense baseline at OOD length 8.
 
-## Layout
+```bash
+uv run python inference.py   task=kv_retrieval   model.pe_variant=nope   model.attention_mode=full   inferencer.from_pretrained=saved/kv_retrieval_full_nope/model_best.pth   inferencer.eval_length=8
+```
 
-| Path | Purpose |
-| --- | --- |
-| `src/datasets/` | tokenizer, on-the-fly `AdditionDataset`, padding collate |
-| `src/model/` | `DecoderTransformer` (+ RoPE helpers), `generate()` |
-| `src/loss/`, `src/metrics/` | masked cross-entropy, teacher-forced exact match |
-| `src/evaluation/` | autoregressive per-length exact-match sweep (authoritative metric) |
-| `src/trainer/` | training loop (`Trainer`) + AR evaluator (`Inferencer`) |
-| `src/configs/` | Hydra configs; `train.py` / `inference.py` entry points |
-| `notebooks/` | `length_generalization.ipynb` — money plot + verdict |
+Example: evaluate the K-only random addition model at OOD length 7.
 
-Built on the `ml_project_template` PyTorch/Hydra project structure.
+```bash
+uv run python inference.py   task=addition   model.pe_variant=nope   model.attention_mode=k_only_random   inferencer.from_pretrained=saved/addition_k_only_random_nope/model_best.pth   inferencer.eval_length=7
+```
+
+The script prints:
+
+- task name
+- attention mode
+- PE variant
+- exact-match accuracy at the selected length
+- a few decoded examples
+
+## 8. Evaluating the full suite and producing summary files
+
+After training, run:
+
+```bash
+uv run python scripts/evaluate_k_only_suite.py --pe-variant nope
+```
+
+This script loads all default checkpoints it can find and writes:
+
+- `reports/k_only_suite_nope.csv`
+- `reports/k_only_suite_nope.md`
+
+### What the CSV contains
+
+Each row contains:
+
+- `task`
+- `group` (`retrieval` or `transformation`)
+- `attention_mode`
+- `pe_variant`
+- `length`
+- `accuracy`
+- `is_ood`
+
+
+## 9. Length ranges used by default
+
+Training lengths:
+
+- `addition`: 1-5
+- `kv_retrieval`: 2-5
+- `index_retrieval`: 2-5
+- `sorting`: 2-5
+
+Default evaluation sweeps:
+
+- `addition`: 1-10
+- `kv_retrieval`: 2-10
+- `index_retrieval`: 2-10
+- `sorting`: 2-9
+
+Interpretation:
+
+- lengths inside the training range test in-distribution fitting
+- lengths above the training range test generalization
+
+## 10. What each file now does
+
+- `src/datasets/tasks.py`
+  - defines the four synthetic tasks
+- `src/datasets/algorithmic_dataset.py`
+  - generates fresh train samples and deterministic eval samples on the fly
+- `src/model/transformer.py`
+  - contains the new `attention_mode` switch
+- `src/evaluation/length_generalization.py`
+  - generic autoregressive exact-match evaluation across tasks
+- `scripts/train_k_only_suite.sh`
+  - launches the default grid of training runs
+- `scripts/evaluate_k_only_suite.py`
+  - loads checkpoints, sweeps lengths, and writes CSV/Markdown summaries
+
+## 11. Tests
+
+Run the test suite with:
+
+```bash
+uv run pytest -q
+```
+
+The tests cover:
+
+- addition format compatibility
+- KV retrieval target correctness
+- index retrieval target correctness
+- sorting target correctness
+- answer-only loss masking
+- forward pass shape across all PE/attention variants
+- reduced trainable parameter count for K-only models

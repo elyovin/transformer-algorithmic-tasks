@@ -1,9 +1,10 @@
 defaults:
+  - task: addition
   - model: transformer
   - writer: wandb
-  - metrics: addition
-  - datasets: addition
-  - dataloader: addition
+  - metrics: algorithmic
+  - datasets: algorithmic
+  - dataloader: algorithmic
   - transforms: empty
   - _self_
 
@@ -12,9 +13,6 @@ optimizer:
   lr: 3e-4
   weight_decay: 0.01
 
-# Cosine schedule with a short warmup (5%). OneCycleLR needs the exact number of
-# optimizer steps; it equals n_epochs * epoch_len since the scheduler steps once
-# per training batch and each epoch runs exactly epoch_len batches.
 lr_scheduler:
   _target_: torch.optim.lr_scheduler.OneCycleLR
   max_lr: ${optimizer.lr}
@@ -28,15 +26,15 @@ loss_function:
 
 trainer:
   log_step: 50
-  n_epochs: 20            # x epoch_len = ~5000 optimizer steps
-  epoch_len: 250          # iteration-based: one "epoch" = 250 steps, then eval
+  n_epochs: ${task.trainer_n_epochs}
+  epoch_len: ${task.trainer_epoch_len}
   device_tensors: ["input_ids", "loss_mask"]
   max_grad_norm: 1.0
-  resume_from: null       # null or a checkpoint dir with *.pth + config.yaml
-  device: auto            # "auto" resolves to CPU when no GPU is present
-  override: False         # set True to overwrite a previous run with the same name
-  monitor: "max val_ExactMatch"  # maximize in-distribution exact match
-  save_period: 5          # extra checkpoint every N epochs (best is always saved)
+  resume_from: null
+  device: auto
+  override: False
+  monitor: "max val_ExactMatch"
+  save_period: 5
   early_stop: ${trainer.n_epochs}
   save_dir: "saved"
   seed: 1

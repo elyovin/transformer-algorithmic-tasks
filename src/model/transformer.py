@@ -1,20 +1,8 @@
-"""Minimal decoder-only transformer with a swappable positional-encoding flag.
-
-The ``pe_variant`` flag selects the only thing that differs across the ablation:
-
-* ``"absolute"`` -- learned absolute position embeddings added to token
-  embeddings. Positions beyond the training range are untrained -> expected to
-  **fail** length-generalization (the point of the experiment).
-* ``"nope"``     -- no positional encoding; relies on causal masking only.
-  Expected to generalize best.
-* ``"rope"``     -- rotary embeddings applied to Q/K inside attention. Expected
-  to generalize reasonably.
-
-Everything else is identical across variants, so any OOD difference is
-attributable to the PE alone. The Small config (defaults below) is ~0.8M params.
-"""
+"""Minimal decoder-only transformer with swappable position and attention variants."""
 
 from __future__ import annotations
+
+import math
 
 import torch
 from torch import nn
@@ -23,16 +11,49 @@ from torch.nn import functional as F
 from src.model.positional import apply_rope, build_rope_cache
 
 
+class FixedProjection(nn.Module):
+    def __init__(self, d_model, inner, mode):
+        super().__init__()
+        assert mode in {"identity", "random"}, mode
+        if mode == "identity":
+            weight = torch.eye(inner, d_model)
+        else:
+            weight = torch.randn(inner, d_model) / math.sqrt(d_model)
+        self.register_buffer("weight", weight)
+
+    def forward(self, x):
+        return F.linear(x, self.weight)
+
+
 class CausalSelfAttention(nn.Module):
-    def __init__(self, d_model, n_heads, head_dim, pe_variant, dropout=0.0):
+    def __init__(
+        self,
+        d_model,
+        n_heads,
+        head_dim,
+        pe_variant,
+        attention_mode="full",
+        dropout=0.0,
+    ):
         super().__init__()
         self.n_heads = n_heads
         self.head_dim = head_dim
         self.inner = n_heads * head_dim
         self.pe_variant = pe_variant
-        self.q_proj = nn.Linear(d_model, self.inner)
+        self.attention_mode = attention_mode
+        assert attention_mode in {"full", "k_only_identity", "k_only_random"}, attention_mode
+
+        if attention_mode == "full":
+            self.q_proj = nn.Linear(d_model, self.inner)
+            self.v_proj = nn.Linear(d_model, self.inner)
+        elif attention_mode == "k_only_identity":
+            self.q_proj = FixedProjection(d_model, self.inner, mode="identity")
+            self.v_proj = FixedProjection(d_model, self.inner, mode="identity")
+        else:
+            self.q_proj = FixedProjection(d_model, self.inner, mode="random")
+            self.v_proj = FixedProjection(d_model, self.inner, mode="random")
+
         self.k_proj = nn.Linear(d_model, self.inner)
-        self.v_proj = nn.Linear(d_model, self.inner)
         self.out_proj = nn.Linear(self.inner, d_model)
         self.dropout_p = dropout
         self.resid_dropout = nn.Dropout(dropout)
@@ -49,7 +70,10 @@ class CausalSelfAttention(nn.Module):
             k = apply_rope(k, cos[:T], sin[:T])
 
         attn = F.scaled_dot_product_attention(
-            q, k, v, is_causal=True,
+            q,
+            k,
+            v,
+            is_causal=True,
             dropout_p=self.dropout_p if self.training else 0.0,
         )
         attn = attn.transpose(1, 2).contiguous().view(B, T, self.inner)
@@ -57,10 +81,26 @@ class CausalSelfAttention(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, d_model, n_heads, head_dim, d_ff, pe_variant, dropout=0.0):
+    def __init__(
+        self,
+        d_model,
+        n_heads,
+        head_dim,
+        d_ff,
+        pe_variant,
+        attention_mode="full",
+        dropout=0.0,
+    ):
         super().__init__()
         self.ln1 = nn.LayerNorm(d_model)
-        self.attn = CausalSelfAttention(d_model, n_heads, head_dim, pe_variant, dropout)
+        self.attn = CausalSelfAttention(
+            d_model,
+            n_heads,
+            head_dim,
+            pe_variant,
+            attention_mode=attention_mode,
+            dropout=dropout,
+        )
         self.ln2 = nn.LayerNorm(d_model)
         self.ffn = nn.Sequential(
             nn.Linear(d_model, d_ff),
@@ -70,7 +110,7 @@ class TransformerBlock(nn.Module):
         )
 
     def forward(self, x, rope_cache=None):
-        x = x + self.attn(self.ln1(x), rope_cache)  # pre-norm
+        x = x + self.attn(self.ln1(x), rope_cache)
         x = x + self.ffn(self.ln2(x))
         return x
 
@@ -86,12 +126,15 @@ class DecoderTransformer(nn.Module):
         d_ff: int = 512,
         max_len: int = 64,
         pe_variant: str = "absolute",
+        attention_mode: str = "full",
         dropout: float = 0.0,
         pad_id: int = 13,
     ):
         super().__init__()
         assert pe_variant in {"absolute", "nope", "rope"}, pe_variant
+        assert attention_mode in {"full", "k_only_identity", "k_only_random"}, attention_mode
         self.pe_variant = pe_variant
+        self.attention_mode = attention_mode
         self.max_len = max_len
         self.head_dim = head_dim
         self.pad_id = pad_id
@@ -101,12 +144,20 @@ class DecoderTransformer(nn.Module):
         self.drop = nn.Dropout(dropout)
         self.blocks = nn.ModuleList(
             [
-                TransformerBlock(d_model, n_heads, head_dim, d_ff, pe_variant, dropout)
+                TransformerBlock(
+                    d_model,
+                    n_heads,
+                    head_dim,
+                    d_ff,
+                    pe_variant,
+                    attention_mode=attention_mode,
+                    dropout=dropout,
+                )
                 for _ in range(n_layers)
             ]
         )
         self.ln_f = nn.LayerNorm(d_model)
-        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)  # untied
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
 
         if pe_variant == "rope":
             cos, sin = build_rope_cache(max_len, head_dim, device="cpu")
@@ -125,15 +176,13 @@ class DecoderTransformer(nn.Module):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
     def _rope_cache(self, seq_len, device):
-        # Rebuild if a sequence longer than the cached table appears (rare; our
-        # OOD lengths stay under max_len). Keeps RoPE robust to any length.
         if self.rope_cos.size(0) < seq_len:
             cos, sin = build_rope_cache(seq_len, self.head_dim, device=device)
             self.rope_cos, self.rope_sin = cos, sin
         return self.rope_cos.to(device), self.rope_sin.to(device)
 
     def forward(self, input_ids, **batch):
-        B, T = input_ids.shape
+        _, T = input_ids.shape
         x = self.token_emb(input_ids)
 
         if self.pe_variant == "absolute":
@@ -155,24 +204,12 @@ class DecoderTransformer(nn.Module):
 
     @torch.no_grad()
     def generate(self, prompt_ids, max_new_tokens, eos_id):
-        """Greedy autoregressive decoding.
-
-        Args:
-            prompt_ids (LongTensor): ``[B, P]`` prompts (same length within a
-                call -- guaranteed for a fixed-length eval set).
-            max_new_tokens (int): decoding cap.
-            eos_id (int): stop token.
-        Returns:
-            LongTensor ``[B, steps]`` of generated answer tokens (prompt
-            excluded). Sequences that emitted ``<eos>`` are padded with
-            ``eos_id`` afterwards.
-        """
         was_training = self.training
         self.eval()
         device = prompt_ids.device
-        B = prompt_ids.size(0)
+        batch_size = prompt_ids.size(0)
         seq = prompt_ids
-        finished = torch.zeros(B, dtype=torch.bool, device=device)
+        finished = torch.zeros(batch_size, dtype=torch.bool, device=device)
         generated = []
         for _ in range(max_new_tokens):
             logits = self.forward(input_ids=seq)["logits"]
@@ -196,6 +233,7 @@ class DecoderTransformer(nn.Module):
         return (
             super().__str__()
             + f"\nPE variant: {self.pe_variant}"
+            + f"\nAttention mode: {self.attention_mode}"
             + f"\nAll parameters: {all_p:,}"
             + f"\nTrainable parameters: {train_p:,}"
         )

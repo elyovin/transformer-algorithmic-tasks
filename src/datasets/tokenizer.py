@@ -1,31 +1,32 @@
-"""Character-level tokenizer for the reversed-digit addition task.
+"""Fixed-symbol tokenizer for the algorithmic-task suite.
 
-Vocabulary (14 tokens): digits ``0-9``, ``+``, ``=``, ``<eos>``, ``<pad>``.
-
-Sequences use the **reversed-digit** format::
-
-    rev(a) + rev(b) = rev(s) <eos>
-
-so that the carry propagates in the autoregressive (left-to-right) generation
-direction. Example: ``a=58392, b=74918, s=133310`` ->
-``2 9 3 8 5 + 8 1 9 4 7 = 0 1 3 3 3 1 <eos>``.
+The original branch only needed 14 symbols for reversed-digit addition. This
+experiment adds retrieval-style and transformation-style tasks, so the
+vocabulary also includes separators and a small set of value letters.
 """
 
 from __future__ import annotations
 
 DIGITS = [str(d) for d in range(10)]
+LETTERS = [chr(ord("a") + i) for i in range(10)]
 PLUS = "+"
 EQ = "="
 EOS = "<eos>"
 PAD = "<pad>"
+COMMA = ","
+COLON = ":"
+QUERY = "?"
+AT = "@"
 
 # Fixed vocabulary order. Do NOT reorder: digit ``d`` maps to id ``d``.
-VOCAB = DIGITS + [PLUS, EQ, EOS, PAD]
-VOCAB_SIZE = len(VOCAB)  # 14
+# ``<pad>`` intentionally stays at id 13 for backward compatibility with the
+# previous branch's configs/tests.
+VOCAB = DIGITS + [PLUS, EQ, EOS, PAD, COMMA, COLON, QUERY, AT] + LETTERS
+VOCAB_SIZE = len(VOCAB)
 
 
 class Tokenizer:
-    """Fixed-vocabulary tokenizer with reversed-digit example construction."""
+    """Fixed-vocabulary tokenizer for all synthetic tasks in the branch."""
 
     def __init__(self) -> None:
         self.itos = list(VOCAB)
@@ -43,8 +44,7 @@ class Tokenizer:
         return [self.stoi[s] for s in symbols]
 
     def decode(self, ids, stop_at_eos: bool = True, strip_special: bool = True) -> list[str]:
-        """Ids -> symbols. Stops at the first ``<eos>`` (exclusive) by default
-        and drops special tokens, so the result is the answer digit string."""
+        """Ids -> symbols. Stops at the first ``<eos>`` by default."""
         out = []
         for i in ids:
             s = self.itos[int(i)]
@@ -55,7 +55,24 @@ class Tokenizer:
             out.append(s)
         return out
 
-    # --- reversed-digit example construction -------------------------------
+    def render(self, symbols, strip_special: bool = True) -> str:
+        visible = []
+        for symbol in symbols:
+            if strip_special and symbol in {PAD, EOS}:
+                continue
+            visible.append(symbol)
+        return " ".join(visible)
+
+    def make_lm_example(self, prompt_symbols, answer_symbols):
+        symbols = list(prompt_symbols) + list(answer_symbols)
+        return self.make_example_from_symbols(symbols, answer_start=len(prompt_symbols))
+
+    def make_example_from_symbols(self, symbols, answer_start: int):
+        input_ids = self.encode(symbols)
+        loss_mask = [0] * answer_start + [1] * (len(symbols) - answer_start)
+        return input_ids, loss_mask
+
+    # --- backwards-compatible addition helpers -----------------------------
 
     @staticmethod
     def _rev_digits(n: int) -> list[str]:
@@ -63,31 +80,27 @@ class Tokenizer:
         return list(str(n))[::-1]
 
     def example_symbols(self, a: int, b: int):
-        """Symbols for ``rev(a) + rev(b) = rev(s) <eos>`` plus the index at
-        which the answer (``rev(s) ... <eos>``) begins."""
-        prompt = self._rev_digits(a) + [PLUS] + self._rev_digits(b) + [EQ]
-        answer = self._rev_digits(a + b) + [EOS]
-        return prompt + answer, len(prompt)
+        """Compatibility wrapper for the addition task."""
+        from src.datasets.tasks import get_task
+
+        example = get_task("addition").build_example(a=a, b=b)
+        return example.full_symbols, example.answer_start
 
     def make_example(self, a: int, b: int):
-        """Return ``(input_ids, loss_mask)`` for one example.
-
-        ``loss_mask[i] == 1`` iff token ``i`` is an answer token (a digit of
-        ``rev(s)`` or ``<eos>``); ``0`` for the prompt tokens ``rev(a)``,
-        ``+``, ``rev(b)``, ``=``.
-        """
         symbols, answer_start = self.example_symbols(a, b)
-        input_ids = self.encode(symbols)
-        loss_mask = [0] * answer_start + [1] * (len(symbols) - answer_start)
-        return input_ids, loss_mask
+        return self.make_example_from_symbols(symbols, answer_start)
 
     def make_prompt(self, a: int, b: int) -> list[int]:
-        """Prompt ids up to and including ``=`` (the generation seed)."""
-        return self.encode(self._rev_digits(a) + [PLUS] + self._rev_digits(b) + [EQ])
+        from src.datasets.tasks import get_task
+
+        example = get_task("addition").build_example(a=a, b=b)
+        return self.encode(example.prompt_symbols)
 
     def target_answer_symbols(self, a: int, b: int) -> list[str]:
-        """Symbols the model must generate: ``rev(a + b)`` then ``<eos>``."""
-        return self._rev_digits(a + b) + [EOS]
+        from src.datasets.tasks import get_task
+
+        example = get_task("addition").build_example(a=a, b=b)
+        return list(example.answer_symbols)
 
     def print_vocab(self) -> None:
         mapping = ", ".join(f"{i}:{s!r}" for i, s in enumerate(self.itos))

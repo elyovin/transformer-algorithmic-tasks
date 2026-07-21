@@ -13,16 +13,6 @@ warnings.filterwarnings("ignore", category=UserWarning)
 
 @hydra.main(version_base=None, config_path="src/configs", config_name="inference")
 def main(config):
-    """
-    Autoregressive-greedy exact-match evaluation at a single operand length.
-
-    Loads a trained checkpoint, decodes ``inferencer.n_samples`` fixed-length
-    examples, and prints the exact-match accuracy plus a few decoded examples.
-    For the full per-length curve / money plot, use the analysis notebook.
-
-    Args:
-        config (DictConfig): hydra experiment config.
-    """
     set_random_seed(config.inferencer.seed)
 
     if config.inferencer.device == "auto":
@@ -33,7 +23,6 @@ def main(config):
     model = instantiate(config.model)
     print(model)
 
-    # Resolve the checkpoint relative to the repo root (robust to Hydra's run dir).
     from_pretrained = str(ROOT_PATH / config.inferencer.from_pretrained)
 
     inferencer = Inferencer(
@@ -42,6 +31,7 @@ def main(config):
         from_pretrained=from_pretrained,
         seed=config.inferencer.seed,
         batch_size=config.inferencer.get("batch_size", 256),
+        task_name=config.task.name,
     )
 
     length = config.inferencer.eval_length
@@ -51,14 +41,14 @@ def main(config):
     accuracy, examples = inferencer.exact_match(length, n, return_examples=num_show)
 
     print(
-        f"\nAutoregressive exact-match @ operand length {length} "
-        f"(n={n}): {accuracy:.4f}\n"
+        f"\nTask={config.task.name} | attention_mode={config.model.attention_mode} "
+        f"| pe_variant={config.model.pe_variant}\n"
+        f"Autoregressive exact-match @ length {length} (n={n}): {accuracy:.4f}\n"
     )
     for ex in examples:
         flag = "OK" if ex["correct"] else "XX"
         print(
-            f"  [{flag}] {ex['a']} + {ex['b']}  "
-            f"pred={ex['pred']!r}  target={ex['target']!r}"
+            f"  [{flag}] case={ex['case']}  pred={ex['pred']!r}  target={ex['target']!r}"
         )
 
 

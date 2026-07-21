@@ -1,0 +1,21 @@
+train:
+  _target_: src.datasets.algorithmic_dataset.AlgorithmicDataset
+  task_name: ${task.name}
+  split: train
+  min_len: ${task.train_min_len}
+  max_len: ${task.train_max_len}
+  dataset_length: ${task.train_dataset_length}
+  seed: ${trainer.seed}
+  name: train
+  instance_transforms: ${transforms.instance_transforms.train}
+val:
+  _target_: src.datasets.algorithmic_dataset.AlgorithmicDataset
+  task_name: ${task.name}
+  split: eval
+  min_len: ${task.train_min_len}
+  max_len: ${task.train_max_len}
+  fixed_length: null
+  dataset_length: ${task.val_dataset_length}
+  seed: 12345
+  name: val
+  instance_transforms: ${transforms.instance_transforms.inference}
