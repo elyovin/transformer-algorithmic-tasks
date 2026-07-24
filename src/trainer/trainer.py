@@ -1,3 +1,5 @@
+from src.evaluation.algo_eval import exact_match_at_length
+from src.evaluation.attention_stats import measure_attention
 from src.metrics.tracker import MetricTracker
 from src.trainer.base_trainer import BaseTrainer
 
@@ -6,6 +8,54 @@ class Trainer(BaseTrainer):
     """
     Trainer class. Defines the logic of batch logging and processing.
     """
+
+    def _evaluation_epoch(self, epoch, part, dataloader):
+        """Run the standard evaluation, then (on ``val``) log the greedy
+        autoregressive OOD length sweep **and** the mechanistic attention stats.
+
+        Both are task-generic: the ``val`` dataset is used directly as the eval
+        task (it exposes ``eval_problem/prompt_ids/answer_ids/max_new_tokens``), so
+        this works for addition and every algorithmic task without task-specific
+        code. Logged for analysis only; model selection stays on the teacher-forced
+        ``val_ExactMatch`` monitor. Configure via ``trainer.ood_sweep``
+        (``lengths``, ``n_samples``, ``seed``); omit it to disable.
+        """
+        logs = super()._evaluation_epoch(epoch, part, dataloader)
+
+        ood_cfg = self.cfg_trainer.get("ood_sweep")
+        if ood_cfg is None or part != "val" or self.writer is None:
+            return logs
+
+        task = dataloader.dataset  # the val dataset is the eval task
+        # super() already set the writer step/part to this val epoch.
+        for length in ood_cfg.lengths:
+            acc, _ = exact_match_at_length(
+                self.model,
+                task,
+                length,
+                ood_cfg.n_samples,
+                seed=ood_cfg.seed,
+                device=self.device,
+                batch_size=self.config.dataloader.batch_size,
+            )
+            self.writer.add_scalar(f"OOD_ExactMatch_len{length}", acc)
+            logs[f"OOD_ExactMatch_len{length}"] = acc
+
+            if ood_cfg.get("attention_stats", True):
+                n_attn = min(ood_cfg.get("attention_samples", 64), ood_cfg.n_samples)
+                stats = measure_attention(
+                    self.model,
+                    task,
+                    length,
+                    n_attn,
+                    seed=ood_cfg.seed,
+                    device=self.device,
+                )
+                for name, value in stats.items():
+                    self.writer.add_scalar(f"{name}_len{length}", value)
+                    logs[f"{name}_len{length}"] = value
+
+        return logs
 
     def process_batch(self, batch, metrics: MetricTracker):
         """
@@ -42,17 +92,28 @@ class Trainer(BaseTrainer):
 
         if self.is_train:
             batch["loss"].backward()  # sum of all losses is always called loss
-            self._clip_grad_norm()
+            # Measure the norm before the optimizer step (grads are still the
+            # clipped ones; _clip_grad_norm returns the pre-clip total).
+            self._last_grad_norm = self._clip_grad_norm()
             self.optimizer.step()
             if self.lr_scheduler is not None:
-                self.lr_scheduler.step()
+                # Never step past total_steps (e.g. OneCycleLR raises when
+                # exhausted, which can happen when resuming across runs). Uses the
+                # scheduler's own last_epoch so it is correct after a resume.
+                total_steps = getattr(self.lr_scheduler, "total_steps", None)
+                if total_steps is None or self.lr_scheduler.last_epoch < total_steps:
+                    self.lr_scheduler.step()
+
+        # Weight aggregates by batch size so averages are correct even when the
+        # last batch is smaller than the rest.
+        batch_size = batch["input_ids"].shape[0]
 
         # update metrics for each loss (in case of multiple losses)
         for loss_name in self.config.writer.loss_names:
-            metrics.update(loss_name, batch[loss_name].item())
+            metrics.update(loss_name, batch[loss_name].item(), n=batch_size)
 
         for met in metric_funcs:
-            metrics.update(met.name, met(**batch))
+            metrics.update(met.name, met(**batch), n=batch_size)
         return batch
 
     def _log_batch(self, batch_idx, batch, mode="train"):

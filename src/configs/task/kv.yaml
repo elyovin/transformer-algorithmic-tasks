@@ -1,0 +1,44 @@
+# @package _global_
+# KV retrieval (pure selection). length = number of key-value pairs.
+# n_symbols must be >= the largest OOD length (distinct keys); 64 >= 32.
+model:
+  vocab_size: 67   # n_symbols(64) + '=' + <eos> + <pad>
+  pad_id: 66       # n_symbols + 2
+datasets:
+  train:
+    _target_: src.datasets.kv_dataset.KVDataset
+    split: train
+    min_len: 1
+    max_len: 8
+    n_symbols: 64
+    dataset_length: 100000
+    seed: ${trainer.seed}
+    name: train
+    holdout:
+      seed: ${datasets.val.seed}
+      n: ${datasets.val.dataset_length}
+      min_len: ${datasets.val.min_len}
+      max_len: ${datasets.val.max_len}
+      fixed:
+        seed: ${trainer.ood_sweep.seed}
+        n: ${trainer.ood_sweep.n_samples}
+        lengths: ${trainer.ood_sweep.lengths}
+    instance_transforms: ${transforms.instance_transforms.train}
+  val:
+    _target_: src.datasets.kv_dataset.KVDataset
+    split: eval
+    min_len: 1
+    max_len: 8
+    n_symbols: 64
+    fixed_length: null
+    dataset_length: 512
+    seed: 12345
+    name: val
+    instance_transforms: ${transforms.instance_transforms.inference}
+trainer:
+  ood_sweep:
+    lengths: [8, 10, 12, 16, 24, 32]   # 8 = in-dist anchor (= train max), rest OOD
+    n_samples: 256
+    seed: 12345
+    attention_stats: true
+    attention_samples: 64

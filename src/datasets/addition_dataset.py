@@ -21,6 +21,7 @@ from __future__ import annotations
 import numpy as np
 
 from src.datasets.base_dataset import BaseDataset
+from src.datasets.holdout import build_reserved_hashes, eval_pair, pair_hash
 from src.datasets.sampling import sample_operand
 from src.datasets.tokenizer import Tokenizer
 
@@ -40,6 +41,7 @@ class AdditionDataset(BaseDataset):
         fixed_length: int | None = None,
         seed: int = 0,
         name: str = "train",
+        holdout: dict | None = None,
         *args,
         **kwargs,
     ):
@@ -54,6 +56,13 @@ class AdditionDataset(BaseDataset):
         self.name = name
         self.tokenizer = Tokenizer()
 
+        # Train/val disjointness: reject any train pair whose hash is in the
+        # persisted val holdout. Only the train split needs the guard.
+        self._reserved: set[int] | None = None
+        self._max_operand = 1
+        if split == "train" and holdout is not None:
+            self._reserved, self._max_operand = build_reserved_hashes(**holdout)
+
         # Synthetic index so __len__ / get_dataloaders work; content is generated
         # in __getitem__, not stored here.
         index = [{"id": i} for i in range(dataset_length)]
@@ -62,19 +71,26 @@ class AdditionDataset(BaseDataset):
     def _sample_pair(self, ind: int):
         if self.split == "train":
             # Legacy numpy global RNG -> re-seeded per worker by set_worker_seed.
-            la = int(np.random.randint(self.min_len, self.max_len + 1))
-            lb = int(np.random.randint(self.min_len, self.max_len + 1))
             randint = np.random.randint
-            return sample_operand(la, randint), sample_operand(lb, randint)
+            while True:
+                la = int(randint(self.min_len, self.max_len + 1))
+                lb = int(randint(self.min_len, self.max_len + 1))
+                a = sample_operand(la, randint)
+                b = sample_operand(lb, randint)
+                # Reject pairs held out for eval so train and val stay disjoint.
+                if self._reserved is None:
+                    return a, b
+                if pair_hash(a, b, self._max_operand) not in self._reserved:
+                    return a, b
 
-        # eval: deterministic per index
-        rng = np.random.default_rng(self.seed + ind)
-        if self.fixed_length is not None:
-            la = lb = self.fixed_length
-        else:
-            la = int(rng.integers(self.min_len, self.max_len + 1))
-            lb = int(rng.integers(self.min_len, self.max_len + 1))
-        return sample_operand(la, rng.integers), sample_operand(lb, rng.integers)
+        # eval: deterministic per index (single source of truth in holdout.py)
+        return eval_pair(
+            self.seed,
+            ind,
+            min_len=self.min_len,
+            max_len=self.max_len,
+            fixed_length=self.fixed_length,
+        )
 
     def __getitem__(self, ind: int):
         a, b = self._sample_pair(ind)
@@ -83,6 +99,32 @@ class AdditionDataset(BaseDataset):
             "input_ids": torch.tensor(input_ids, dtype=torch.long),
             "loss_mask": torch.tensor(loss_mask, dtype=torch.long),
         }
+
+    # --- deterministic eval-task interface (for the generic AR evaluator) ---
+    @property
+    def EOS_ID(self) -> int:
+        return self.tokenizer.eos_id
+
+    @property
+    def PAD_ID(self) -> int:
+        return self.tokenizer.pad_id
+
+    def eval_problem(self, seed: int, idx: int, length: int):
+        return eval_pair(
+            seed, idx, min_len=self.min_len, max_len=self.max_len, fixed_length=length
+        )
+
+    def prompt_ids(self, problem):
+        a, b = problem
+        return self.tokenizer.make_prompt(a, b)
+
+    def answer_ids(self, problem):
+        a, b = problem
+        syms = [s for s in self.tokenizer.target_answer_symbols(a, b) if s != "<eos>"]
+        return self.tokenizer.encode(syms)
+
+    def max_new_tokens(self, length: int) -> int:
+        return length + 3
 
     @staticmethod
     def _assert_index_is_valid(index):

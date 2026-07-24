@@ -56,6 +56,7 @@ class BaseTrainer:
                 tensor name.
         """
         self.is_train = True
+        self._last_grad_norm = 0.0  # pre-clip grad norm of the latest train step
 
         self.config = config
         self.cfg_trainer = self.config.trainer
@@ -218,7 +219,7 @@ class BaseTrainer:
                 else:
                     raise e
 
-            self.train_metrics.update("grad_norm", self._get_grad_norm())
+            self.train_metrics.update("grad_norm", self._last_grad_norm)
 
             # log current results
             if batch_idx % self.log_step == 0:
@@ -376,12 +377,17 @@ class BaseTrainer:
     def _clip_grad_norm(self):
         """
         Clips the gradient norm by the value defined in
-        config.trainer.max_grad_norm
+        config.trainer.max_grad_norm and returns the **pre-clip** total norm.
+
+        ``clip_grad_norm_`` returns the total norm computed before scaling, so it
+        is the honest value to log (capping it at ``max_grad_norm`` would hide
+        gradient spikes). When clipping is disabled, compute it directly.
         """
-        if self.config["trainer"].get("max_grad_norm", None) is not None:
-            clip_grad_norm_(
-                self.model.parameters(), self.config["trainer"]["max_grad_norm"]
-            )
+        max_grad_norm = self.config["trainer"].get("max_grad_norm", None)
+        if max_grad_norm is not None:
+            norm = clip_grad_norm_(self.model.parameters(), max_grad_norm)
+            return norm.item() if isinstance(norm, torch.Tensor) else float(norm)
+        return self._get_grad_norm()
 
     @torch.no_grad()
     def _get_grad_norm(self, norm_type=2):
@@ -499,7 +505,9 @@ class BaseTrainer:
         """
         resume_path = str(resume_path)
         self.logger.info(f"Loading checkpoint: {resume_path} ...")
-        checkpoint = torch.load(resume_path, self.device)
+        checkpoint = torch.load(
+            resume_path, map_location=self.device, weights_only=False
+        )
         self.start_epoch = checkpoint["epoch"] + 1
         self.mnt_best = checkpoint["monitor_best"]
 
@@ -545,7 +553,9 @@ class BaseTrainer:
             self.logger.info(f"Loading model weights from: {pretrained_path} ...")
         else:
             print(f"Loading model weights from: {pretrained_path} ...")
-        checkpoint = torch.load(pretrained_path, self.device)
+        checkpoint = torch.load(
+            pretrained_path, map_location=self.device, weights_only=False
+        )
 
         if checkpoint.get("state_dict") is not None:
             self.model.load_state_dict(checkpoint["state_dict"])

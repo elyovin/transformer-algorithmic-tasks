@@ -1,0 +1,70 @@
+# Normalizer ablation: softmax vs ReLU/L attention on algorithmic tasks.
+#
+# Run with the standard entry point + this config name, choosing task + arm:
+#   python train.py --config-name normalizer_train task=kv \
+#     model.attn_normalizer=relu writer.run_name=kv_relu_s0 trainer.seed=0
+#
+# Everything is held IDENTICAL across the softmax and relu arms except
+# model.attn_normalizer -- that is the ablation. PE is NoPE (matches the
+# dispersion theorem's MLP+attention-only architecture and imposes no length
+# ceiling). qk-layernorm is ON in both arms. Tight max_grad_norm keeps the
+# fragile ReLU arm stable (do not change it between arms).
+defaults:
+  - model: transformer
+  - task: add            # override: task=dyck|kv|index
+  - writer: wandb
+  - transforms: empty
+  - _self_
+
+model:
+  pe_variant: nope
+  attn_normalizer: softmax   # override per run: model.attn_normalizer=relu
+  qk_layernorm: true
+  attn_alpha: 1.0
+  max_len: 160               # unused under NoPE (no pos-emb / assert); safe headroom
+
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 3e-4
+  weight_decay: 0.01
+
+lr_scheduler:
+  _target_: torch.optim.lr_scheduler.OneCycleLR
+  max_lr: ${optimizer.lr}
+  total_steps: ${mul:${trainer.n_epochs},${trainer.epoch_len}}
+  pct_start: 0.05
+  anneal_strategy: cos
+  cycle_momentum: false
+
+loss_function:
+  _target_: src.loss.masked_ce.MaskedCrossEntropyLoss
+
+dataloader:
+  _target_: torch.utils.data.DataLoader
+  batch_size: 256
+  num_workers: 2
+  pin_memory: false
+
+metrics:
+  train:
+    - _target_: src.metrics.exact_match.ExactMatch
+      name: "ExactMatch"
+  inference:
+    - _target_: src.metrics.exact_match.ExactMatch
+      name: "ExactMatch"
+
+trainer:
+  log_step: 50
+  n_epochs: 60             # algorithmic tasks grok late; budget generously
+  epoch_len: 250
+  device_tensors: ["input_ids", "loss_mask"]
+  max_grad_norm: 1.0       # tight + identical across arms (ReLU is fragile)
+  resume_from: null
+  device: auto
+  override: False
+  monitor: "max val_ExactMatch"
+  save_period: 10
+  early_stop: ${trainer.n_epochs}
+  save_dir: "saved"
+  seed: 0
+  # trainer.ood_sweep is provided by the task config.

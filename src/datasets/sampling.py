@@ -19,7 +19,16 @@ def sample_operand(length: int, randint) -> int:
 
     A length ``> 1`` operand has a non-zero leading digit so the length is
     genuine; length ``1`` allows ``0``.
+
+    Built digit-by-digit (Python big int) rather than ``randint(10**(length-1),
+    10**length)`` because the numpy integer bound is int64-limited, so ``10 **
+    length`` overflows past ~18 digits. The distribution is identical: a non-zero
+    leading digit followed by uniform digits is uniform over all ``length``-digit
+    numbers.
     """
     if length <= 1:
         return int(randint(0, 10))
-    return int(randint(10 ** (length - 1), 10 ** length))
+    n = int(randint(1, 10))  # leading digit 1-9 keeps the length genuine
+    for _ in range(length - 1):
+        n = n * 10 + int(randint(0, 10))
+    return n

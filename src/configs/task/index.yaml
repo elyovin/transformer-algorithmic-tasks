@@ -1,0 +1,44 @@
+# @package _global_
+# INDEX: retrieve token at a given position (pure-position selection).
+# length = sequence length. Also the NoPE sanity-gate task.
+model:
+  vocab_size: 45   # n_symbols(32) + 10 digits + '=' + <eos> + <pad>
+  pad_id: 44       # n_symbols + 12
+datasets:
+  train:
+    _target_: src.datasets.index_dataset.IndexDataset
+    split: train
+    min_len: 1
+    max_len: 8
+    n_symbols: 32
+    dataset_length: 100000
+    seed: ${trainer.seed}
+    name: train
+    holdout:
+      seed: ${datasets.val.seed}
+      n: ${datasets.val.dataset_length}
+      min_len: ${datasets.val.min_len}
+      max_len: ${datasets.val.max_len}
+      fixed:
+        seed: ${trainer.ood_sweep.seed}
+        n: ${trainer.ood_sweep.n_samples}
+        lengths: ${trainer.ood_sweep.lengths}
+    instance_transforms: ${transforms.instance_transforms.train}
+  val:
+    _target_: src.datasets.index_dataset.IndexDataset
+    split: eval
+    min_len: 1
+    max_len: 8
+    n_symbols: 32
+    fixed_length: null
+    dataset_length: 512
+    seed: 12345
+    name: val
+    instance_transforms: ${transforms.instance_transforms.inference}
+trainer:
+  ood_sweep:
+    lengths: [8, 10, 12, 16, 24, 32]   # 8 = in-dist anchor (= train max), rest OOD
+    n_samples: 256
+    seed: 12345
+    attention_stats: true
+    attention_samples: 64

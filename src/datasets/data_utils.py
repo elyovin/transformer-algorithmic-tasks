@@ -2,7 +2,8 @@ from itertools import repeat
 
 from hydra.utils import instantiate
 
-from src.datasets.collate import collate_fn
+from src.datasets.collate import make_collate_fn
+from src.datasets.tokenizer import Tokenizer
 from src.utils.init_utils import set_worker_seed
 
 
@@ -75,10 +76,12 @@ def get_dataloaders(config, device):
             f"be larger than the dataset length ({len(dataset)})"
         )
 
+        # Pad with this task's pad id (tasks have different vocabularies).
+        pad_id = getattr(dataset, "PAD_ID", Tokenizer().pad_id)
         partition_dataloader = instantiate(
             config.dataloader,
             dataset=dataset,
-            collate_fn=collate_fn,
+            collate_fn=make_collate_fn(pad_id),
             drop_last=(dataset_partition == "train"),
             shuffle=(dataset_partition == "train"),
             worker_init_fn=set_worker_seed,

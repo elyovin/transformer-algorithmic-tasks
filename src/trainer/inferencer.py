@@ -42,7 +42,7 @@ class Inferencer:
     def _from_pretrained(self, path):
         """Load model weights from a checkpoint (``state_dict`` or raw)."""
         print(f"Loading model weights from: {path} ...")
-        checkpoint = torch.load(str(path), map_location=self.device)
+        checkpoint = torch.load(str(path), map_location=self.device, weights_only=False)
         state = (
             checkpoint["state_dict"]
             if isinstance(checkpoint, dict) and "state_dict" in checkpoint

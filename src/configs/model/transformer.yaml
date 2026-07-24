@@ -7,8 +7,14 @@ n_layers: 4
 n_heads: 2
 head_dim: 64
 d_ff: 512             # 4x expansion
-max_len: 64           # covers the longest OOD sequence (~49); absolute PE
-                      # positions beyond the training range are untrained (the point)
+max_len: 160          # covers the longest length-45 eval sequence (~140 tokens:
+                      # 45+45 operand digits, 46-digit sum, plus separators/<eos>).
+                      # Training tops out at ~94 tokens (30+30 digits), so absolute
+                      # PE positions 94-159 are untrained -> it soft-fails OOD (the point)
 pe_variant: absolute  # override per run: absolute | nope | rope
 dropout: 0.0
 pad_id: 13
+# Attention-normalizer ablation axis (see configs/normalizer_train.yaml).
+attn_normalizer: softmax  # softmax | relu  -- the only thing that differs across arms
+qk_layernorm: false       # ON in the normalizer study (held identical across arms)
+attn_alpha: 1.0           # ReLU/L divisor exponent L**(-alpha); 1.0 = Wortsman default

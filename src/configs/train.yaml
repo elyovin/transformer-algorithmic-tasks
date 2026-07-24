@@ -28,10 +28,15 @@ loss_function:
 
 trainer:
   log_step: 50
-  n_epochs: 20            # x epoch_len = ~5000 optimizer steps
+  n_epochs: 80            # x epoch_len = 20000 optimizer steps. 30-digit addition
+                          # groks late (a long plateau then a sharp transition), so
+                          # it needs a large budget; the run is still improving at 30.
   epoch_len: 250          # iteration-based: one "epoch" = 250 steps, then eval
   device_tensors: ["input_ids", "loss_mask"]
-  max_grad_norm: 1.0
+  # Real grad norms sit at ~15-47 during the grok transition; clipping to 1.0
+  # throttled updates ~20-47x and lengthened the plateau. 5.0 still guards against
+  # blow-ups without strangling the transition (watch the logged grad_norm).
+  max_grad_norm: 5.0
   resume_from: null       # null or a checkpoint dir with *.pth + config.yaml
   device: auto            # "auto" resolves to CPU when no GPU is present
   override: False         # set True to overwrite a previous run with the same name
@@ -40,3 +45,11 @@ trainer:
   early_stop: ${trainer.n_epochs}
   save_dir: "saved"
   seed: 1
+  # Greedy autoregressive length sweep logged each epoch (analysis only; does not
+  # drive model selection). len 30 = in-distribution anchor (= train max_len),
+  # 35/40/45 = OOD. seed 12345 matches the val set + inference.yaml so every eval
+  # scores identical pairs. Only lengths <= train max_len are held out of training.
+  ood_sweep:
+    lengths: [30, 35, 40, 45]
+    n_samples: 256
+    seed: 12345

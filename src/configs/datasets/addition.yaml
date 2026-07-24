@@ -1,21 +1,36 @@
-# train: fresh on-the-fly samples, operand lengths uniform in [1, 5].
-# val:   deterministic in-distribution set (mixed lengths 1-5) for the
+# train: fresh on-the-fly samples, operand lengths uniform in [1, 30].
+# val:   deterministic in-distribution set (mixed lengths 1-30) for the
 #        teacher-forced ExactMatch monitor -- identical across PE variants.
 train:
   _target_: src.datasets.addition_dataset.AdditionDataset
   split: train
   min_len: 1
-  max_len: 5
+  max_len: 30
   dataset_length: 100000        # nominal length; content generated per __getitem__
   seed: ${trainer.seed}
   name: train
+  # Reject any train pair held out for val -> train/val provably disjoint.
+  # Interpolated from the val partition so the two never drift apart.
+  holdout:
+    seed: ${datasets.val.seed}
+    n: ${datasets.val.dataset_length}
+    min_len: ${datasets.val.min_len}
+    max_len: ${datasets.val.max_len}
+    path: saved/holdout/addition_val.pt
+    # Also reserve the in-distribution fixed-length eval pairs (the length
+    # generalization curve's anchors, e.g. length 30). Lengths > max_len can't
+    # collide with train operands and are ignored during reservation.
+    fixed:
+      seed: ${trainer.ood_sweep.seed}
+      n: ${trainer.ood_sweep.n_samples}
+      lengths: ${trainer.ood_sweep.lengths}
   instance_transforms: ${transforms.instance_transforms.train}
 val:
   _target_: src.datasets.addition_dataset.AdditionDataset
   split: eval
   min_len: 1
-  max_len: 5
-  fixed_length: null            # null -> mixed lengths 1-5 (in-distribution)
+  max_len: 30
+  fixed_length: null            # null -> mixed lengths 1-30 (in-distribution)
   dataset_length: 512
   seed: 12345
   name: val
