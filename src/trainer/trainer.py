@@ -1,4 +1,4 @@
-from src.evaluation.algo_eval import exact_match_at_length
+from src.evaluation.algo_eval import exact_match_at_length, token_accuracy_at_length
 from src.evaluation.attention_stats import measure_attention
 from src.metrics.tracker import MetricTracker
 from src.trainer.base_trainer import BaseTrainer
@@ -40,6 +40,21 @@ class Trainer(BaseTrainer):
             )
             self.writer.add_scalar(f"OOD_ExactMatch_len{length}", acc)
             logs[f"OOD_ExactMatch_len{length}"] = acc
+
+            # Teacher-forced per-token accuracy: separates real per-token
+            # robustness from the exact-match ~= p**answer_len threshold (matters
+            # for multi-token answers; ~= exact match for single-token tasks).
+            tok = token_accuracy_at_length(
+                self.model,
+                task,
+                length,
+                ood_cfg.n_samples,
+                seed=ood_cfg.seed,
+                device=self.device,
+                batch_size=self.config.dataloader.batch_size,
+            )
+            self.writer.add_scalar(f"OOD_TokenAcc_len{length}", tok)
+            logs[f"OOD_TokenAcc_len{length}"] = tok
 
             if ood_cfg.get("attention_stats", True):
                 n_attn = min(ood_cfg.get("attention_samples", 64), ood_cfg.n_samples)

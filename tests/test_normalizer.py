@@ -14,7 +14,11 @@ from src.datasets.dyck_dataset import EQ as DYCK_EQ
 from src.datasets.dyck_dataset import DyckDataset
 from src.datasets.index_dataset import IndexDataset
 from src.datasets.kv_dataset import KVDataset
-from src.evaluation.algo_eval import exact_match_at_length, sweep_lengths
+from src.evaluation.algo_eval import (
+    exact_match_at_length,
+    sweep_lengths,
+    token_accuracy_at_length,
+)
 from src.evaluation.attention_stats import measure_attention
 from src.model.transformer import DecoderTransformer
 
@@ -183,6 +187,19 @@ def test_generic_evaluator_runs_all_tasks():
             assert 0.0 <= acc <= 1.0 and len(ex) <= 2
         sw = sweep_lengths(m, task, [8, 12], n=8, seed=0, batch_size=8)
         assert set(sw) == {8, 12} and all(0.0 <= v <= 1.0 for v in sw.values())
+
+
+def test_token_accuracy_runs_all_tasks():
+    # Teacher-forced per-token accuracy is a valid fraction for every task/arm,
+    # and (single forward pass) needs no greedy decode.
+    for task_name in ["dyck", "kv", "index"]:
+        task, vocab, pad = _eval_task(task_name)
+        for norm in NORMALIZERS:
+            m = _model(vocab, pad, norm)
+            ta = token_accuracy_at_length(
+                m, task, length=10, n=16, seed=0, batch_size=8
+            )
+            assert 0.0 <= ta <= 1.0
 
 
 def test_attention_stats_ranges():

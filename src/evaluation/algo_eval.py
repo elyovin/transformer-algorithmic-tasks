@@ -89,6 +89,66 @@ def exact_match_at_length(
     return n_correct / n, examples
 
 
+@torch.no_grad()
+def token_accuracy_at_length(
+    model,
+    task,
+    length: int,
+    n: int,
+    seed: int = 0,
+    device: str = "cpu",
+    batch_size: int = 256,
+):
+    """Teacher-forced per-token accuracy over the answer + ``<eos>`` positions.
+
+    Unlike :func:`exact_match_at_length` (all-or-nothing greedy decode, which
+    falls off like ``p**answer_len``), each answer token is scored independently
+    under gold-prefix teacher forcing -- separating genuine per-token robustness
+    from the exact-match length threshold. For single-token-answer tasks (e.g. KV)
+    it tracks exact match closely; it earns its keep on multi-token answers
+    (addition).
+
+    Returns the micro-averaged fraction of correct answer/``<eos>`` predictions.
+    """
+    model.eval()
+    eos_id = task.EOS_ID
+    problems = [task.eval_problem(seed, idx, length) for idx in range(n)]
+    # full = prompt + answer + <eos>; score the positions that predict answer..eos.
+    seqs, prompt_lens = [], []
+    for p in problems:
+        prompt, answer = task.prompt_ids(p), task.answer_ids(p)
+        seqs.append(list(prompt) + list(answer) + [eos_id])
+        prompt_lens.append(len(prompt))
+
+    # Absolute-PE guard (mirrors exact_match_at_length): unscorable -> 0.0.
+    if getattr(model, "pe_variant", None) == "absolute" and (
+        getattr(model, "max_len", None) is not None
+        and max(len(s) for s in seqs) > model.max_len
+    ):
+        return 0.0
+
+    # Bucket equal-length full sequences so each batch is a rectangular tensor.
+    buckets = defaultdict(list)
+    for j, s in enumerate(seqs):
+        buckets[len(s)].append(j)
+
+    tok_correct = tok_total = 0
+    for idxs in buckets.values():
+        for start in range(0, len(idxs), batch_size):
+            chunk = idxs[start : start + batch_size]
+            x = torch.tensor([seqs[j] for j in chunk], dtype=torch.long, device=device)
+            logits = model(input_ids=x)["logits"]
+            correct = logits[:, :-1].argmax(dim=-1) == x[:, 1:]  # predicts x[:, 1:]
+            # A shifted position j predicts original position j+1; score it when
+            # that position is an answer/<eos> target (i.e. j + 1 >= prompt_len).
+            pos = torch.arange(1, x.size(1), device=device)[None, :]
+            plen = torch.tensor([prompt_lens[j] for j in chunk], device=device)[:, None]
+            mask = pos >= plen
+            tok_correct += int((correct & mask).sum().item())
+            tok_total += int(mask.sum().item())
+    return tok_correct / max(tok_total, 1)
+
+
 def sweep_lengths(
     model,
     task,
