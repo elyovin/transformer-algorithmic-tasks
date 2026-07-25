@@ -24,26 +24,42 @@ from torch.nn import functional as F
 
 from src.model.positional import apply_rope, build_rope_cache
 
+# The ablation axis. All four share the same scoring path; they differ only in
+# what (if anything) bounds the resulting coefficients -- see CausalSelfAttention.
+NORMALIZERS = ("softmax", "relu", "relu_raw", "relu_clip")
+
 
 class CausalSelfAttention(nn.Module):
     """Causal self-attention with a swappable normalizer.
 
-    ``attn_normalizer``:
+    ``attn_normalizer`` -- the four arms differ only in what bounds the attention
+    coefficients, which is exactly the axis the dispersion argument turns on:
 
-    * ``"softmax"`` -- standard sum-to-one attention. Uses the fused
+    * ``"softmax"``   -- standard sum-to-one attention (total mass 1, so the max
+      coefficient must decay like ``Theta(1/n)``). Uses the fused
       ``scaled_dot_product_attention`` fast path unless attention weights are
       being captured for mechanistic analysis.
-    * ``"relu"``    -- ReLU/L attention (Wortsman et al.): ``L**(-alpha) * relu``
+    * ``"relu"``      -- ReLU/L attention (Wortsman et al.): ``L**(-alpha) * relu``
       of the scaled scores, with **no** softmax and **no** sum-to-one constraint,
       so coefficients can be exactly zero. ``L`` is the number of valid (causal,
       non-pad) keys per query = ``i + 1`` for query position ``i`` (pad is never
       attended under causal masking + trailing padding, so the divisor is
       padding-independent). ``alpha=1`` reproduces the paper's ``L**(-1) * relu``.
+      Mass is bounded *on average* per key but grows with the number of active keys.
+    * ``"relu_raw"``  -- plain ``relu`` of the scaled scores, no rescaling of any
+      kind. Nothing bounds a coefficient or the total mass, so the attention
+      output scale is free to grow with sequence length (the control for "is the
+      ``1/L`` divisor what hurts, or is it the missing normalization?").
+    * ``"relu_clip"`` -- ``min(relu(scores), attn_clip)``: each coefficient gets a
+      constant ceiling instead of a length-dependent divisor, so the per-key scale
+      is length-independent while the total mass is still unconstrained. Note the
+      clamp has zero gradient above the ceiling, so saturated coefficients stop
+      learning (a second route to dead coefficients besides ``relu``'s own).
 
     ``qk_layernorm`` applies a per-head ``LayerNorm(head_dim)`` to Q and K before
-    scoring (held ON across both arms in the ablation). Set ``capture_attn`` to
+    scoring (held ON across all arms in the ablation). Set ``capture_attn`` to
     stash the normalized attention matrix in ``last_attn`` for the entropy /
-    max-coefficient / sparsity measurements.
+    max-coefficient / sparsity / total-mass measurements.
     """
 
     def __init__(
@@ -56,15 +72,17 @@ class CausalSelfAttention(nn.Module):
         attn_normalizer="softmax",
         qk_layernorm=False,
         attn_alpha=1.0,
+        attn_clip=1.0,
     ):
         super().__init__()
-        assert attn_normalizer in {"softmax", "relu"}, attn_normalizer
+        assert attn_normalizer in NORMALIZERS, attn_normalizer
         self.n_heads = n_heads
         self.head_dim = head_dim
         self.inner = n_heads * head_dim
         self.pe_variant = pe_variant
         self.attn_normalizer = attn_normalizer
         self.attn_alpha = attn_alpha
+        self.attn_clip = attn_clip
         self.q_proj = nn.Linear(d_model, self.inner)
         self.k_proj = nn.Linear(d_model, self.inner)
         self.v_proj = nn.Linear(d_model, self.inner)
@@ -111,8 +129,8 @@ class CausalSelfAttention(nn.Module):
         return self.resid_dropout(self.out_proj(attn))
 
     def _manual_attention(self, q, k, v):
-        """Explicit attention (softmax or ReLU/L), used for the ReLU arm and
-        whenever attention weights are captured (SDPA hides its weights)."""
+        """Explicit attention, used for every ReLU arm and whenever attention
+        weights are captured (SDPA hides its weights)."""
         T = q.size(-2)
         scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
         causal = torch.ones(T, T, dtype=torch.bool, device=q.device).tril()
@@ -120,10 +138,14 @@ class CausalSelfAttention(nn.Module):
         if self.attn_normalizer == "softmax":
             scores = scores.masked_fill(~causal, float("-inf"))
             weights = torch.softmax(scores, dim=-1)
-        else:  # ReLU/L
+        else:  # ReLU family: no softmax, no sum-to-one, exact zeros possible
             weights = F.relu(scores).masked_fill(~causal, 0.0)
-            valid = causal.sum(dim=-1).clamp_min(1).to(weights.dtype)  # (T,) = i+1
-            weights = weights / valid.pow(self.attn_alpha).view(1, 1, T, 1)
+            if self.attn_normalizer == "relu":  # ReLU/L: length-dependent divisor
+                valid = causal.sum(dim=-1).clamp_min(1).to(weights.dtype)  # (T,)=i+1
+                weights = weights / valid.pow(self.attn_alpha).view(1, 1, T, 1)
+            elif self.attn_normalizer == "relu_clip":  # constant per-coef ceiling
+                weights = weights.clamp_max(self.attn_clip)
+            # "relu_raw": plain relu(scores), deliberately left unscaled.
 
         if self.capture_attn:
             self.last_attn = weights.detach()
@@ -144,6 +166,7 @@ class TransformerBlock(nn.Module):
         attn_normalizer="softmax",
         qk_layernorm=False,
         attn_alpha=1.0,
+        attn_clip=1.0,
     ):
         super().__init__()
         self.ln1 = nn.LayerNorm(d_model)
@@ -156,6 +179,7 @@ class TransformerBlock(nn.Module):
             attn_normalizer=attn_normalizer,
             qk_layernorm=qk_layernorm,
             attn_alpha=attn_alpha,
+            attn_clip=attn_clip,
         )
         self.ln2 = nn.LayerNorm(d_model)
         self.ffn = nn.Sequential(
@@ -187,12 +211,15 @@ class DecoderTransformer(nn.Module):
         attn_normalizer: str = "softmax",
         qk_layernorm: bool = False,
         attn_alpha: float = 1.0,
+        attn_clip: float = 1.0,
     ):
         super().__init__()
         assert pe_variant in {"absolute", "nope", "rope"}, pe_variant
-        assert attn_normalizer in {"softmax", "relu"}, attn_normalizer
+        assert attn_normalizer in NORMALIZERS, attn_normalizer
         self.pe_variant = pe_variant
         self.attn_normalizer = attn_normalizer
+        self.attn_alpha = attn_alpha
+        self.attn_clip = attn_clip
         self.max_len = max_len
         self.head_dim = head_dim
         self.pad_id = pad_id
@@ -214,6 +241,7 @@ class DecoderTransformer(nn.Module):
                     attn_normalizer=attn_normalizer,
                     qk_layernorm=qk_layernorm,
                     attn_alpha=attn_alpha,
+                    attn_clip=attn_clip,
                 )
                 for _ in range(n_layers)
             ]
@@ -329,10 +357,16 @@ class DecoderTransformer(nn.Module):
     def __str__(self):
         all_p = self.num_parameters()
         train_p = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        # Spell out the arm's hyperparameter so the console log identifies the run.
+        norm = self.attn_normalizer
+        if norm == "relu":
+            norm += f" (alpha={self.attn_alpha})"
+        elif norm == "relu_clip":
+            norm += f" (clip={self.attn_clip})"
         return (
             super().__str__()
             + f"\nPE variant: {self.pe_variant}"
-            + f"\nAttention normalizer: {self.attn_normalizer}"
+            + f"\nAttention normalizer: {norm}"
             + f"\nAll parameters: {all_p:,}"
             + f"\nTrainable parameters: {train_p:,}"
         )

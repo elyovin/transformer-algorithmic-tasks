@@ -1,14 +1,20 @@
-# Normalizer ablation: softmax vs ReLU/L attention on algorithmic tasks.
+# Normalizer ablation: softmax vs the ReLU-attention family on algorithmic tasks.
 #
 # Run with the standard entry point + this config name, choosing task + arm:
 #   python train.py --config-name normalizer_train task=kv \
 #     model.attn_normalizer=relu writer.run_name=kv_relu_s0 trainer.seed=0
 #
-# Everything is held IDENTICAL across the softmax and relu arms except
-# model.attn_normalizer -- that is the ablation. PE is NoPE (matches the
-# dispersion theorem's MLP+attention-only architecture and imposes no length
-# ceiling). qk-layernorm is ON in both arms. Tight max_grad_norm keeps the
-# fragile ReLU arm stable (do not change it between arms).
+# Arms (model.attn_normalizer):
+#   softmax    sum-to-one; max coefficient must decay like 1/n (the dispersion bound)
+#   relu       ReLU/L -- relu(scores) / L**attn_alpha, L = valid keys per query
+#   relu_raw   plain relu(scores), no normalization of any kind
+#   relu_clip  min(relu(scores), attn_clip) -- constant ceiling, no length divisor
+#
+# Everything is held IDENTICAL across arms except model.attn_normalizer (plus that
+# arm's own knob, attn_alpha or attn_clip) -- that is the ablation. PE is NoPE
+# (matches the dispersion theorem's MLP+attention-only architecture and imposes no
+# length ceiling). qk-layernorm is ON in every arm. Tight max_grad_norm keeps the
+# fragile ReLU arms stable (do not change it between arms).
 defaults:
   - model: transformer
   - task: add            # override: task=dyck|kv|index
@@ -18,9 +24,10 @@ defaults:
 
 model:
   pe_variant: nope
-  attn_normalizer: softmax   # override per run: model.attn_normalizer=relu
+  attn_normalizer: softmax   # override per run: relu | relu_raw | relu_clip
   qk_layernorm: true
-  attn_alpha: 1.0
+  attn_alpha: 1.0            # relu arm only
+  attn_clip: 1.0             # relu_clip arm only
   max_len: 160               # unused under NoPE (no pos-emb / assert); safe headroom
 
 optimizer:

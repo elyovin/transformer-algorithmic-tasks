@@ -15,6 +15,8 @@ pe_variant: absolute  # override per run: absolute | nope | rope
 dropout: 0.0
 pad_id: 13
 # Attention-normalizer ablation axis (see configs/normalizer_train.yaml).
-attn_normalizer: softmax  # softmax | relu  -- the only thing that differs across arms
+attn_normalizer: softmax  # softmax | relu | relu_raw | relu_clip -- the only thing
+                          # that differs across arms
 qk_layernorm: false       # ON in the normalizer study (held identical across arms)
-attn_alpha: 1.0           # ReLU/L divisor exponent L**(-alpha); 1.0 = Wortsman default
+attn_alpha: 1.0           # relu arm only: ReLU/L divisor exponent L**(-alpha); 1.0 = Wortsman
+attn_clip: 1.0            # relu_clip arm only: constant per-coefficient ceiling
